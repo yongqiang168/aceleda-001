@@ -16,6 +16,10 @@ const ROOT = path.resolve(__dirname, '..')
 const DIST = path.join(ROOT, 'dist')
 const PORT = Number(process.env.PORT || 5173)
 
+// 静态文件与请求体大小上限，避免异常请求打爆内存。
+const MAX_JSON_BODY = 8 * 1024
+const MAX_PROXY_BODY = 20 * 1024 * 1024
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -63,11 +67,21 @@ const sandbox = /^(1|true|yes)$/i.test(String(process.env.BANKLOOKUP_SANDBOX || 
 const lookupBase = sandbox ? 'https://api.banklookup.net/sandbox' : 'https://api.banklookup.net'
 const readerBase = String(process.env.VIETQR_READER_BASE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
-function sendJson(res, status, data) {
-  res.writeHead(status, {
+function sendJson(res, status, data, options = {}) {
+  // 响应头已发出时再写一次会抛 ERR_HTTP_HEADERS_SENT，导致整个进程退出。
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end()
+    return
+  }
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
-  })
+  }
+  // 请求体没读完就拒绝时，连接里还残留着未消费的请求数据，
+  // 复用该连接的下一次请求会读到错位的数据并一直挂着。
+  // 明确要求关闭连接，让客户端另开新连接。
+  if (options.close) headers.Connection = 'close'
+  res.writeHead(status, headers)
   res.end(JSON.stringify(data))
 }
 
@@ -79,7 +93,7 @@ function readJsonBody(req) {
     req.setEncoding('utf8')
     req.on('data', (chunk) => {
       size += Buffer.byteLength(chunk)
-      if (size > 8192) tooLarge = true
+      if (size > MAX_JSON_BODY) tooLarge = true
       else if (!tooLarge) body += chunk
     })
     req.on('end', () => {
@@ -105,7 +119,10 @@ async function handleLookup(req, res, verifyEndpoint) {
   const reject = (status, message) => sendJson(
     res,
     status,
-    verifyEndpoint ? { verified: false, error: message } : { message }
+    verifyEndpoint ? { verified: false, error: message } : { message },
+    // 请求体没读完就返回时，连接里还留着未消费的数据，
+    // 复用该连接的下一次请求会读到错位数据并一直挂着，必须关闭连接。
+    { close: !req.complete }
   )
   if (req.method !== 'POST') return reject(405, 'Chỉ hỗ trợ POST')
   if (!apiKey || !apiSecret) {
@@ -185,7 +202,16 @@ async function proxyReader(req, res, pathname) {
     let body
     if (!['GET', 'HEAD'].includes(req.method)) {
       const chunks = []
-      for await (const chunk of req) chunks.push(chunk)
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > MAX_PROXY_BODY) {
+          const error = new Error('Request body is too large')
+          error.status = 413
+          throw error
+        }
+        chunks.push(chunk)
+      }
       body = Buffer.concat(chunks)
       headers['content-length'] = String(body.length)
     }
@@ -195,12 +221,20 @@ async function proxyReader(req, res, pathname) {
       body,
       signal: controller.signal
     })
+    // 先把响应体读完，再写响应头：否则上游中途断开时，
+    // 响应头已发出，再走 catch 分支写 JSON 会抛 ERR_HTTP_HEADERS_SENT。
+    const buf = Buffer.from(await upstream.arrayBuffer())
     res.writeHead(upstream.status, {
       'Content-Type': upstream.headers.get('content-type') || 'application/json; charset=utf-8'
     })
-    const buf = Buffer.from(await upstream.arrayBuffer())
     res.end(buf)
-  } catch {
+  } catch (error) {
+    if (error?.status === 413) {
+      // 请求体没读完，连接里残留着未消费的数据，
+      // 复用该连接的下一次请求会读到错位的数据并一直挂着。
+      // 回 413 并声明关闭连接，响应发完后直接断开 socket。
+      return sendJson(res, 413, { detail: 'Dữ liệu gửi lên quá lớn' }, { close: true })
+    }
     sendJson(res, 502, { detail: 'Không thể kết nối dịch vụ VietQR Reader' })
   } finally {
     clearTimeout(timeout)
@@ -208,9 +242,18 @@ async function proxyReader(req, res, pathname) {
 }
 
 function safeJoin(distDir, urlPath) {
-  const decoded = decodeURIComponent(urlPath.split('?')[0])
-  const filePath = path.join(distDir, decoded)
-  if (!filePath.startsWith(distDir)) return null
+  let decoded
+  try {
+    decoded = decodeURIComponent(urlPath.split('?')[0])
+  } catch {
+    // 非法百分号编码（如 %zz）
+    return null
+  }
+  const filePath = path.resolve(distDir, `.${path.posix.sep}${decoded}`)
+  // 用 path.relative 判断是否真的在 dist 之内，
+  // 直接 startsWith 会把同级目录（如 dist-secret）误判为合法路径。
+  const rel = path.relative(distDir, filePath)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null
   return filePath
 }
 
@@ -226,20 +269,37 @@ function serveStatic(req, res, pathname) {
   if (!fs.existsSync(filePath)) {
     // SPA fallback
     const index = path.join(DIST, 'index.html')
+    // 先读文件再写响应头：读取失败时才能返回 500，而不是在响应头已发出后崩溃。
+    let body
+    try {
+      body = fs.readFileSync(index)
+    } catch {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+      return res.end('Internal Server Error')
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' })
-    return res.end(fs.readFileSync(index))
+    return res.end(body)
   }
   const ext = path.extname(filePath).toLowerCase()
+  let body
+  try {
+    body = fs.readFileSync(filePath)
+  } catch {
+    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+    return res.end('Internal Server Error')
+  }
   res.writeHead(200, {
     'Content-Type': MIME[ext] || 'application/octet-stream',
     'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable'
   })
-  res.end(fs.readFileSync(filePath))
+  res.end(body)
 }
 
 const server = http.createServer(async (req, res) => {
-  const pathname = new URL(req.url || '/', 'http://localhost').pathname
   try {
+    // new URL() 对畸形请求行（如 "//"）会抛 Invalid URL，
+    // 必须在 try 内解析，否则未捕获异常会让整个进程退出。
+    const pathname = new URL(req.url || '/', 'http://localhost').pathname
     if (pathname === '/api/verify-beneficiary') return await handleLookup(req, res, true)
     if (pathname === '/api/vietqr/lookup') return await handleLookup(req, res, false)
     if (pathname.startsWith('/vqr/') || pathname === '/vqr') return await proxyReader(req, res, pathname)
